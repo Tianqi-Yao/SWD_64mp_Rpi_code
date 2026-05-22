@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+# Hybrid preview + focus control for Arducam 64MP (OV64A40).
+# Default: Picamera2 QTGL preview (correct colors, instant LP/EV via set_controls).
+# Press V to switch to rpicam-still preview (also correct colors, needs debounce restart).
+# All captures use rpicam-still subprocess (avoids OOM on full 64MP).
+#
+# LensPosition: 0.0 = infinity, higher = closer (~12cm at max)
+#
+# Usage: python3 preview_focus_hybrid.py
+
+import os
+import sys
+import time
+import select
+import termios
+import tty
+import subprocess
+from datetime import datetime
+from picamera2 import Picamera2, Preview
+
+# -- Config --
+PREVIEW_X = 100
+PREVIEW_Y = 50
+PREVIEW_W = 1280
+PREVIEW_H = 720
+
+LORES_W = PREVIEW_W
+LORES_H = PREVIEW_H
+
+INIT_LP   = 5.0
+LP_MIN    = 0.0
+LP_MAX    = 10.0        # updated at startup
+EV_MIN    = -4.0
+EV_MAX    =  4.0
+ZOOM_MIN  = 1
+ZOOM_MAX  = 8
+
+SENSOR_W  = 9248
+SENSOR_H  = 6944
+
+DEBOUNCE_S    = 0.25
+RESTART_DELAY = 0.15
+
+FULL_MODE = "9248:6944:12:P"
+HALF_MODE = "4624:3472:12:P"
+
+OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "captures")
+
+INFO_FMT = (
+    "LP=%lp  Focus=%focus  FPS=%fps  "
+    "Exp=%exp us  AG=%ag  DG=%dg  AF=%afstate"
+)
+
+ROI_PRESETS = {
+    '`': (0.50, 0.50, 1.00, 1.00),
+    '1': (0.50, 0.50, 0.50, 0.50),
+    '2': (0.25, 0.25, 0.50, 0.50),
+    '3': (0.75, 0.25, 0.50, 0.50),
+    '4': (0.25, 0.75, 0.50, 0.50),
+    '5': (0.75, 0.75, 0.50, 0.50),
+    '6': (0.50, 0.50, 0.25, 0.25),
+    '7': (0.25, 0.25, 0.25, 0.25),
+    '8': (0.75, 0.25, 0.25, 0.25),
+    '9': (0.25, 0.75, 0.25, 0.25),
+    '0': (0.75, 0.75, 0.25, 0.25),
+}
+
+
+# -- Helpers --
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def ts():
+    return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def read_key():
+    if select.select([sys.stdin], [], [], 0)[0]:
+        return sys.stdin.read(1)
+    return ''
+
+
+def _read_lp_max(cam):
+    try:
+        ctrl = cam.camera_controls.get("LensPosition")
+        if ctrl and len(ctrl) >= 2 and ctrl[1] > 0:
+            return float(ctrl[1])
+    except Exception:
+        pass
+    return 10.0
+
+
+# -- State --
+
+class State:
+    def __init__(self):
+        self.lp        = INIT_LP
+        self.ev        = 0.0
+        self.zoom      = 1
+        self.zoom_cx   = 0.5
+        self.zoom_cy   = 0.5
+        self.save_full = True       # True=9248x6944, False=4624x3472
+        self.backend   = "qtgl"     # "qtgl" or "still"
+
+    def roi(self):
+        if self.zoom <= 1:
+            return (0.0, 0.0, 1.0, 1.0)
+        w = clamp(1.0 / self.zoom, 0.05, 1.0)
+        h = clamp(1.0 / self.zoom, 0.05, 1.0)
+        x = clamp(self.zoom_cx - w / 2, 0.0, 1.0 - w)
+        y = clamp(self.zoom_cy - h / 2, 0.0, 1.0 - h)
+        return (x, y, w, h)
+
+    def scaler_crop(self):
+        rx, ry, rw, rh = self.roi()
+        pw = max(int(rw * SENSOR_W), 64)
+        ph = max(int(rh * SENSOR_H), 64)
+        px = clamp(int(rx * SENSOR_W), 0, SENSOR_W - pw)
+        py = clamp(int(ry * SENSOR_H), 0, SENSOR_H - ph)
+        return (px, py, pw, ph)
+
+    def save_mode_cmd(self):
+        return FULL_MODE if self.save_full else HALF_MODE
+
+    def save_res_tag(self):
+        return "64mp" if self.save_full else "half"
+
+
+# -- PicaBackend (QTGL) --
+
+class PicaBackend:
+    def __init__(self):
+        self.cam = None
+
+    def start(self, state):
+        global LP_MAX
+        self.cam = Picamera2()
+        LP_MAX = _read_lp_max(self.cam)
+        cfg = self.cam.create_preview_configuration(
+            main={"size": (4624, 3472)},
+            lores={"size": (LORES_W, LORES_H)},
+            display="lores",
+        )
+        self.cam.configure(cfg)
+        self.cam.start_preview(Preview.QTGL)
+        self.cam.start()
+        time.sleep(1.5)
+        self.cam.set_controls({
+            "AfMode": 0,
+            "LensPosition": state.lp,
+            "ExposureValue": state.ev,
+        })
+        if state.zoom > 1:
+            self.cam.set_controls({"ScalerCrop": state.scaler_crop()})
+
+    def stop(self):
+        if self.cam is not None:
+            try:
+                self.cam.stop_preview()
+            except Exception:
+                pass
+            try:
+                self.cam.stop()
+            except Exception:
+                pass
+            try:
+                self.cam.close()
+            except Exception:
+                pass
+            self.cam = None
+        time.sleep(0.3)
+
+    def apply_controls(self, state):
+        if self.cam:
+            self.cam.set_controls({
+                "AfMode": 0,
+                "LensPosition": state.lp,
+                "ExposureValue": state.ev,
+            })
+
+    def apply_zoom(self, state):
+        if self.cam:
+            self.cam.set_controls({"ScalerCrop": state.scaler_crop()})
+
+    def alive(self):
+        return self.cam is not None
+
+
+# -- StillBackend (rpicam-still) --
+
+class StillBackend:
+    def __init__(self):
+        self.proc     = None
+        self._pending = False
+        self._last_t  = 0.0
+
+    def _cmd(self, state):
+        x, y, w, h = state.roi()
+        return [
+            "rpicam-still",
+            "-t", "0",
+            "--mode", "4624:3472:12:P",
+            "--preview", "%d,%d,%d,%d" % (PREVIEW_X, PREVIEW_Y, PREVIEW_W, PREVIEW_H),
+            "--info-text", INFO_FMT,
+            "--autofocus-mode", "manual",
+            "--lens-position", "%.2f" % state.lp,
+            "--ev", "%.1f" % state.ev,
+            "--roi", "%.4f,%.4f,%.4f,%.4f" % (x, y, w, h),
+            "--verbose", "0",
+        ]
+
+    def start(self, state):
+        self.proc = subprocess.Popen(
+            self._cmd(state),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.proc = None
+
+    def restart(self, state):
+        self.stop()
+        time.sleep(RESTART_DELAY)
+        self.start(state)
+        self._pending = False
+
+    def mark_dirty(self):
+        self._pending = True
+        self._last_t  = time.time()
+
+    def tick(self, state):
+        if not self.alive() and not self._pending:
+            print("\n[WARN] rpicam-still died, restarting...")
+            self.restart(state)
+        if self._pending and (time.time() - self._last_t > DEBOUNCE_S):
+            self.restart(state)
+            print("\rLP=%.2f  EV=%+.1f  Zoom=%dx" % (
+                state.lp, state.ev, state.zoom), end="", flush=True)
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+
+# -- Save helpers --
+
+def _stop_for_save(state, qbe, sbe):
+    if state.backend == "qtgl":
+        qbe.stop()
+    else:
+        sbe.stop()
+        time.sleep(0.1)
+
+
+def _restore_after_save(state, qbe, sbe):
+    if state.backend == "qtgl":
+        qbe.start(state)
+    else:
+        sbe.start(state)
+
+
+def save_single(state, qbe, sbe):
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    fname = "%s_%s_lp%.2f_ev%.1f.jpg" % (ts(), state.save_res_tag(), state.lp, state.ev)
+    path  = os.path.join(OUTPUT_DIR, fname)
+    _stop_for_save(state, qbe, sbe)
+    cmd = (
+        "rpicam-still -n --immediate --mode %s "
+        "--autofocus-mode manual --lens-position %.2f --ev %.1f -o %s"
+        % (state.save_mode_cmd(), state.lp, state.ev, path)
+    )
+    print("\n[SAVE] %s  LP=%.2f  EV=%.1f ..." % (
+        "9248x6944" if state.save_full else "4624x3472", state.lp, state.ev))
+    ret = os.system(cmd)
+    time.sleep(0.15)
+    _restore_after_save(state, qbe, sbe)
+    if ret == 0:
+        print("[SAVE] Done: %s" % path)
+    else:
+        print("[SAVE] Error (exit %d)" % ret)
+
+
+def save_burst(state, qbe, sbe, count=5):
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    step    = 0.25
+    half    = count // 2
+    offsets = [round(-half * step + i * step, 2) for i in range(count)]
+    lps     = [round(clamp(state.lp + d, LP_MIN, LP_MAX), 2) for d in offsets]
+    print("\n[BURST] %d shots, LP: %s" % (count, lps))
+    _stop_for_save(state, qbe, sbe)
+    for lp in lps:
+        fname = "%s_%s_lp%.2f_ev%.1f.jpg" % (ts(), state.save_res_tag(), lp, state.ev)
+        path  = os.path.join(OUTPUT_DIR, fname)
+        cmd = (
+            "rpicam-still -n --immediate --mode %s "
+            "--autofocus-mode manual --lens-position %.2f --ev %.1f -o %s"
+            % (state.save_mode_cmd(), lp, state.ev, path)
+        )
+        ret = os.system(cmd)
+        if ret == 0:
+            print("  LP=%.2f -> %s" % (lp, fname))
+        else:
+            print("  LP=%.2f -> Error (exit %d)" % (lp, ret))
+        time.sleep(0.3)
+    _restore_after_save(state, qbe, sbe)
+    print("[BURST] Done. Output: %s" % OUTPUT_DIR)
+
+
+def ev_bracket(state, qbe, sbe):
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    offsets = [-2.0, -1.0, 0.0, 1.0, 2.0]
+    evs     = [round(clamp(state.ev + d, EV_MIN, EV_MAX), 1) for d in offsets]
+    base_ts = ts()
+    print("\n[EV-BRACKET] LP=%.2f, EV values: %s" % (state.lp, evs))
+    _stop_for_save(state, qbe, sbe)
+    for i, ev in enumerate(evs):
+        fname = "%s_%s_lp%.2f_ev%.1f_brk%d.jpg" % (
+            base_ts, state.save_res_tag(), state.lp, ev, i)
+        path  = os.path.join(OUTPUT_DIR, fname)
+        cmd = (
+            "rpicam-still -n --immediate --mode %s "
+            "--autofocus-mode manual --lens-position %.2f --ev %.1f -o %s"
+            % (state.save_mode_cmd(), state.lp, ev, path)
+        )
+        ret = os.system(cmd)
+        if ret == 0:
+            print("  EV=%+.1f -> %s" % (ev, fname))
+        else:
+            print("  EV=%+.1f -> Error (exit %d)" % (ev, ret))
+        time.sleep(0.3)
+    _restore_after_save(state, qbe, sbe)
+    print("[EV-BRACKET] Done. Output: %s" % OUTPUT_DIR)
+
+
+# -- Print controls --
+
+def print_controls(lp_max):
+    print()
+    print("=" * 62)
+    print("  HYBRID PREVIEW  (default: Picamera2 QTGL)")
+    print("  LP: 0.0=infinity  %.2f=closest (~12cm)" % lp_max)
+    print("=" * 62)
+    print("  Focus")
+    print("    = / -         LP +0.1 / -0.1  (fine)")
+    print("    ] / [         LP +0.5 / -0.5  (medium)")
+    print("    . / ,         LP +1.0 / -1.0  (coarse)")
+    print()
+    print("  Exposure")
+    print("    e / w         EV +0.5 / -0.5")
+    print()
+    print("  Zoom  (QTGL: ScalerCrop | still: --roi sensor crop)")
+    print("    z / x         zoom in / out  (1x to %dx)" % ZOOM_MAX)
+    print("    i / k         pan up / down")
+    print("    j / l         pan left / right")
+    print("    r             reset zoom 1x, center")
+    print()
+    print("  ROI presets")
+    print("    `             full frame (1x)")
+    print("    1-5           2x regions: center / TL / TR / BL / BR")
+    print("    6-0           4x regions: center / TL / TR / BL / BR")
+    print()
+    print("  Capture")
+    print("    s             save single (current resolution)")
+    print("    b             burst: 5 shots LP +/-0.5")
+    print("    n             EV bracket: 5 shots EV -2 to +2 at current LP")
+    print()
+    print("  Mode")
+    print("    v             toggle preview backend (QTGL <-> rpicam-still)")
+    print("    m             toggle save resolution (FULL 9248x6944 <-> HALF 4624x3472)")
+    print()
+    print("    f             print current state to terminal")
+    print("    q             quit")
+    print("=" * 62)
+    print("  QTGL: LP/EV/zoom instant.  still: 0.25s debounce restart.")
+    print("  still mode shows LP/focus/FPS in preview window title bar.")
+    print("=" * 62)
+    print()
+
+
+# -- Main --
+
+def main():
+    global LP_MAX
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    state    = State()
+    state.lp = INIT_LP
+
+    qbe = PicaBackend()
+    sbe = StillBackend()
+
+    print("[INFO] Starting QTGL preview...")
+    qbe.start(state)
+    state.lp = min(state.lp, LP_MAX)
+    print("[INFO] LP range: %.2f - %.2f" % (LP_MIN, LP_MAX))
+    print_controls(LP_MAX)
+    print("[INFO] QTGL preview active.  Output: %s" % OUTPUT_DIR)
+    print()
+
+    fd  = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+
+    try:
+        while True:
+            if state.backend == "still":
+                sbe.tick(state)
+
+            key = read_key()
+            if not key:
+                time.sleep(0.02)
+                continue
+
+            # -- Quit
+            if key in ('q', 'Q'):
+                break
+
+            # -- Focus
+            elif key == '=':
+                state.lp = round(clamp(state.lp + 0.1, LP_MIN, LP_MAX), 2)
+                if state.backend == "qtgl": qbe.apply_controls(state)
+                else: sbe.mark_dirty()
+
+            elif key == '-':
+                state.lp = round(clamp(state.lp - 0.1, LP_MIN, LP_MAX), 2)
+                if state.backend == "qtgl": qbe.apply_controls(state)
+                else: sbe.mark_dirty()
+
+            elif key == ']':
+                state.lp = round(clamp(state.lp + 0.5, LP_MIN, LP_MAX), 2)
+                if state.backend == "qtgl": qbe.apply_controls(state)
+                else: sbe.mark_dirty()
+
+            elif key == '[':
+                state.lp = round(clamp(state.lp - 0.5, LP_MIN, LP_MAX), 2)
+                if state.backend == "qtgl": qbe.apply_controls(state)
+                else: sbe.mark_dirty()
+
+            elif key == '.':
+                state.lp = round(clamp(state.lp + 1.0, LP_MIN, LP_MAX), 2)
+                if state.backend == "qtgl": qbe.apply_controls(state)
+                else: sbe.mark_dirty()
+
+            elif key == ',':
+                state.lp = round(clamp(state.lp - 1.0, LP_MIN, LP_MAX), 2)
+                if state.backend == "qtgl": qbe.apply_controls(state)
+                else: sbe.mark_dirty()
+
+            # -- EV
+            elif key in ('e', 'E'):
+                state.ev = round(clamp(state.ev + 0.5, EV_MIN, EV_MAX), 1)
+                if state.backend == "qtgl": qbe.apply_controls(state)
+                else: sbe.mark_dirty()
+
+            elif key in ('w', 'W'):
+                state.ev = round(clamp(state.ev - 0.5, EV_MIN, EV_MAX), 1)
+                if state.backend == "qtgl": qbe.apply_controls(state)
+                else: sbe.mark_dirty()
+
+            # -- Zoom
+            elif key in ('z', 'Z'):
+                state.zoom = clamp(state.zoom + 1, ZOOM_MIN, ZOOM_MAX)
+                if state.backend == "qtgl": qbe.apply_zoom(state)
+                else: sbe.mark_dirty()
+
+            elif key in ('x', 'X'):
+                state.zoom = clamp(state.zoom - 1, ZOOM_MIN, ZOOM_MAX)
+                if state.backend == "qtgl": qbe.apply_zoom(state)
+                else: sbe.mark_dirty()
+
+            # -- Pan
+            elif key == 'i':
+                state.zoom_cy = clamp(state.zoom_cy - 0.05, 0.05, 0.95)
+                if state.backend == "qtgl": qbe.apply_zoom(state)
+                else: sbe.mark_dirty()
+
+            elif key == 'k':
+                state.zoom_cy = clamp(state.zoom_cy + 0.05, 0.05, 0.95)
+                if state.backend == "qtgl": qbe.apply_zoom(state)
+                else: sbe.mark_dirty()
+
+            elif key == 'j':
+                state.zoom_cx = clamp(state.zoom_cx - 0.05, 0.05, 0.95)
+                if state.backend == "qtgl": qbe.apply_zoom(state)
+                else: sbe.mark_dirty()
+
+            elif key == 'l':
+                state.zoom_cx = clamp(state.zoom_cx + 0.05, 0.05, 0.95)
+                if state.backend == "qtgl": qbe.apply_zoom(state)
+                else: sbe.mark_dirty()
+
+            # -- Reset zoom
+            elif key in ('r', 'R'):
+                state.zoom    = 1
+                state.zoom_cx = 0.5
+                state.zoom_cy = 0.5
+                if state.backend == "qtgl": qbe.apply_zoom(state)
+                else: sbe.mark_dirty()
+
+            # -- ROI presets
+            elif key in ROI_PRESETS:
+                cx, cy, w, h = ROI_PRESETS[key]
+                state.zoom_cx = cx
+                state.zoom_cy = cy
+                state.zoom    = clamp(int(round(1.0 / w)) if w < 1.0 else 1, ZOOM_MIN, ZOOM_MAX)
+                if state.backend == "qtgl": qbe.apply_zoom(state)
+                else: sbe.mark_dirty()
+
+            # -- Toggle preview backend
+            elif key in ('v', 'V'):
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+                if state.backend == "qtgl":
+                    print("\n[MODE] Switching to rpicam-still preview...")
+                    qbe.stop()
+                    state.backend = "still"
+                    sbe.start(state)
+                    print("[MODE] rpicam-still active. LP/focus shown in window title.")
+                else:
+                    print("\n[MODE] Switching to Picamera2 QTGL preview...")
+                    sbe.stop()
+                    time.sleep(0.3)
+                    state.backend = "qtgl"
+                    qbe.start(state)
+                    print("[MODE] QTGL active.")
+                tty.setcbreak(fd)
+
+            # -- Toggle save resolution
+            elif key in ('m', 'M'):
+                state.save_full = not state.save_full
+                print("\n[RES] Save: %s" % (
+                    "9248x6944 FULL" if state.save_full else "4624x3472 HALF"))
+
+            # -- Capture
+            elif key in ('s', 'S'):
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+                save_single(state, qbe, sbe)
+                tty.setcbreak(fd)
+
+            elif key in ('b', 'B'):
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+                save_burst(state, qbe, sbe)
+                tty.setcbreak(fd)
+
+            elif key in ('n', 'N'):
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+                ev_bracket(state, qbe, sbe)
+                tty.setcbreak(fd)
+
+            # -- Info
+            elif key in ('f', 'F'):
+                roi = state.roi()
+                print("\n[INFO] backend=%s  LP=%.2f  EV=%+.1f  "
+                      "Zoom=%dx  Center=(%.2f,%.2f)  "
+                      "ROI=(%.3f,%.3f,%.3f,%.3f)  save=%s" % (
+                    state.backend, state.lp, state.ev,
+                    state.zoom, state.zoom_cx, state.zoom_cy,
+                    roi[0], roi[1], roi[2], roi[3],
+                    "FULL" if state.save_full else "HALF"))
+
+    except KeyboardInterrupt:
+        pass
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        if state.backend == "qtgl":
+            qbe.stop()
+        else:
+            sbe.stop()
+        print("\n[INFO] Exited.")
+
+
+if __name__ == "__main__":
+    main()
