@@ -74,6 +74,7 @@ def scan_range(picam2, positions, settle, out_dir, label):
         picam2.set_controls({"LensPosition": lp})
         time.sleep(settle)
         frame = picam2.capture_array()
+        frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
         score = laplacian_sharpness(frame)
         scores.append(score)
         fname = "lp%.2f_s%.0f.jpg" % (lp, score)
@@ -113,7 +114,7 @@ def run_calibration():
     # Setup camera
     picam2 = Picamera2()
     config = picam2.create_preview_configuration(
-        main={"size": (width, height), "format": "BGR888"}
+        main={"size": (width, height), "format": "RGB888"}
     )
     picam2.configure(config)
     picam2.start()

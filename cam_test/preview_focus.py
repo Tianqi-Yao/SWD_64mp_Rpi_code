@@ -351,12 +351,27 @@ def _ts():
 
 
 def save_single(picam2, state, out_dir):
-    fname = "%s_lp%.2f_s%.0f.jpg" % (_ts(), state.lp, state.sharpness)
-    path  = os.path.join(out_dir, fname)
-    still_cfg = picam2.create_still_configuration(main={"size": (SAVE_WIDTH, SAVE_HEIGHT)})
-    picam2.switch_mode_and_capture_file(still_cfg, path)
-    print("[SAVE] %s" % path)
-    state.set_msg("Saved: %s" % fname)
+    # Use rpicam-still to avoid OOM on full-res (SAVE_WIDTH x SAVE_HEIGHT).
+    # Picamera2 must be stopped first since both share the camera hardware.
+    fname    = "%s_lp%.2f_s%.0f.jpg" % (_ts(), state.lp, state.sharpness)
+    path     = os.path.join(out_dir, fname)
+    mode_str = "%d:%d:12:P" % (SAVE_WIDTH, SAVE_HEIGHT)
+    picam2.stop()
+    cmd = (
+        "rpicam-still -n --immediate --mode %s "
+        "--lens-position %.2f --ev %.1f -o %s"
+        % (mode_str, state.lp, state.ev, path)
+    )
+    ret = os.system(cmd)
+    picam2.start()
+    time.sleep(1)
+    picam2.set_controls({"AfMode": 0, "LensPosition": state.lp})
+    if ret == 0:
+        print("[SAVE] %s" % path)
+        state.set_msg("Saved: %s" % fname)
+    else:
+        print("[SAVE] Error: rpicam-still failed (exit %d)" % ret)
+        state.set_msg("Save failed (exit %d)" % ret)
 
 
 def save_burst(picam2, state, out_dir):
@@ -387,7 +402,7 @@ def main():
 
     picam2 = Picamera2()
     config = picam2.create_preview_configuration(
-        main={"size": (CAPTURE_WIDTH, CAPTURE_HEIGHT), "format": "BGR888"}
+        main={"size": (CAPTURE_WIDTH, CAPTURE_HEIGHT), "format": "RGB888"}
     )
     picam2.configure(config)
     picam2.start()
@@ -460,6 +475,7 @@ def main():
 
     while True:
         frame = picam2.capture_array()
+        frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
         state.tick_fps()
 
         # Sharpness on full capture frame (optionally inside ROI)
