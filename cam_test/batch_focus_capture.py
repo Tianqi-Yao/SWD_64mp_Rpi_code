@@ -4,7 +4,7 @@
 # Every INTERVAL_SECONDS: captures one image at each LensPosition in LENS_POSITIONS.
 # Uses rpicam-still for maximum quality.
 #
-# LensPosition: 0.0 = infinity, 10.0 = ~12cm closest
+# LensPosition: 0.0 = infinity, 16.0 = ~9-10cm closest
 #
 # Output: ~/Desktop/images/manual_focus/
 # Log:    ~/Desktop/images/batch_log.txt
@@ -31,10 +31,10 @@ CAPTURE_MODES = {
 CAPTURE_MODE  = "full"         # change to "half" for faster captures
 INTERVAL_SECONDS = 1800        # 30 minutes between cycles
 
-# LensPosition sweep: 0.0=infinity, 10.0=~12cm
+# LensPosition sweep: 0.0=infinity, 16.0=~9-10cm
 # Finer step = more positions per cycle, longer each cycle
 LENS_START    = 1.0
-LENS_END      = 10.0
+LENS_END      = 16.0
 LENS_STEP     = 0.5            # 0.5 gives 19 positions; use 1.0 for 10 positions
 
 # Exposure compensation applied to every capture

@@ -2,7 +2,7 @@
 # Capture a single 64MP photo (9248x6944) at a specified LensPosition.
 # Uses rpicam-still subprocess -- avoids OOM (no Python frame buffer).
 #
-# LensPosition: 0.0 = infinity, higher = closer (~12cm at ~10.0)
+# LensPosition: 0.0 = infinity, higher = closer (~9-10cm at ~16.0)
 #
 # Usage:
 #   python3 capture_64mp.py --lens-position 5.0
@@ -30,12 +30,12 @@ def main():
             "  1.0  = ~2m\n"
             "  3.0  = ~0.5m\n"
             "  5.0  = ~0.3m\n"
-            " 10.0  = ~12cm (closest)\n"
+            " 16.0  = ~9-10cm (closest)\n"
         )
     )
     parser.add_argument(
         "--lens-position", type=float, default=None,
-        help="Manual focus: 0.0 (infinity) to ~10.0 (closest ~12cm)"
+        help="Manual focus: 0.0 (infinity) to ~16.0 (closest ~9-10cm)"
     )
     parser.add_argument(
         "--af", action="store_true",

@@ -8,7 +8,7 @@
 # Measures Laplacian sharpness at each position, saves images,
 # plots the sharpness curve, and reports the best LensPosition.
 #
-# LensPosition: 0.0 = infinity, 10.0 = ~12cm closest
+# LensPosition: 0.0 = infinity, 16.0 = ~9-10cm closest
 # Scan modes (resolution used during scan):
 #   quick  2312x1736 ~26.7fps  fast, less detail
 #   normal 4624x3472 ~7.6fps   recommended
@@ -44,7 +44,7 @@ SETTLE_TIMES = {
 }
 
 SCAN_START  = 0.0
-SCAN_END    = 10.0
+SCAN_END    = 16.0
 FINE_RANGE  = 1.0   # scan best_lp +/- FINE_RANGE in phase 2
 FINE_STEP   = 0.1
 
@@ -89,7 +89,7 @@ def plot_curve(positions, scores, best_lp, best_score, path, title):
     plt.plot(positions, scores, "b-o", markersize=4, linewidth=1.5)
     plt.axvline(best_lp, color="r", linestyle="--",
                 label="Best LP=%.2f  score=%.0f" % (best_lp, best_score))
-    plt.xlabel("LensPosition  (0.0=infinity, 10.0=~12cm)")
+    plt.xlabel("LensPosition  (0.0=infinity, 16.0=~9-10cm)")
     plt.ylabel("Sharpness (Laplacian variance)")
     plt.title(title)
     plt.legend()

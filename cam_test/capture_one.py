@@ -43,7 +43,7 @@ def main():
     parser.add_argument("--mode", choices=list(RPICAM_MODES.keys()), default="half",
                         help="Sensor mode (default: half = 4624x3472)")
     parser.add_argument("--lens-position", type=float, default=None,
-                        help="Manual focus: LensPosition 0.0 (inf) to ~10+ (closest)")
+                        help="Manual focus: LensPosition 0.0 (inf) to ~16.0 (closest)")
     parser.add_argument("--af", action="store_true",
                         help="Autofocus (overrides --lens-position)")
     parser.add_argument("--af-time", type=int, default=5000,

@@ -18,7 +18,7 @@ import os
 from datetime import datetime
 from picamera2 import Picamera2
 
-FOCUS_MIN, FOCUS_MAX = 0.0, 10.0
+FOCUS_MIN, FOCUS_MAX = 0.0, 16.0
 focus = 5.0
 step = 0.5
 THUMB_DIR = os.path.expanduser("~/Desktop/focus_thumbs")
@@ -63,11 +63,11 @@ while True:
 
     elif key.lower() == 't':
         try:
-            new_step = float(input("\nEnter new step size (0.0-10.0): "))
-            if 0 < new_step <= 10.0:
+            new_step = float(input("\nEnter new step size (0.0-16.0): "))
+            if 0 < new_step <= 16.0:
                 step = round(new_step, 2)
             else:
-                print("Step must be between 0 and 10.")
+                print("Step must be between 0 and 16.")
         except ValueError:
             print("Invalid input.")
 

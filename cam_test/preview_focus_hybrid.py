@@ -4,7 +4,7 @@
 # Press V to switch to rpicam-still preview (also correct colors, needs debounce restart).
 # All captures use rpicam-still subprocess (avoids OOM on full 64MP).
 #
-# LensPosition: 0.0 = infinity, higher = closer (~12cm at max)
+# LensPosition: 0.0 = infinity, higher = closer (~9-10cm at max)
 #
 # Usage: python3 preview_focus_hybrid.py
 
@@ -27,13 +27,14 @@ PREVIEW_H = 720
 LORES_W = PREVIEW_W
 LORES_H = PREVIEW_H
 
-INIT_LP   = 5.0
+INIT_LP   = 15.0
 LP_MIN    = 0.0
-LP_MAX    = 10.0        # updated at startup
+LP_USER_MAX = 16.0      # hard cap regardless of what camera reports
+LP_MAX    = LP_USER_MAX # updated at startup
 EV_MIN    = -4.0
 EV_MAX    =  4.0
 ZOOM_MIN  = 1
-ZOOM_MAX  = 8
+ZOOM_MAX  = 20
 
 SENSOR_W  = 9248
 SENSOR_H  = 6944
@@ -86,10 +87,10 @@ def _read_lp_max(cam):
     try:
         ctrl = cam.camera_controls.get("LensPosition")
         if ctrl and len(ctrl) >= 2 and ctrl[1] > 0:
-            return float(ctrl[1])
+            return min(float(ctrl[1]), LP_USER_MAX)
     except Exception:
         pass
-    return 10.0
+    return LP_USER_MAX
 
 
 # -- State --
@@ -317,7 +318,7 @@ def save_burst(state, qbe, sbe, count=5):
 
 def ev_bracket(state, qbe, sbe):
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    offsets = [-2.0, -1.0, 0.0, 1.0, 2.0]
+    offsets = [-1.0, -0.5, 0.0, 0.5, 1.0]
     evs     = [round(clamp(state.ev + d, EV_MIN, EV_MAX), 1) for d in offsets]
     base_ts = ts()
     print("\n[EV-BRACKET] LP=%.2f, EV values: %s" % (state.lp, evs))
@@ -347,7 +348,7 @@ def print_controls(lp_max):
     print()
     print("=" * 62)
     print("  HYBRID PREVIEW  (default: Picamera2 QTGL)")
-    print("  LP: 0.0=infinity  %.2f=closest (~12cm)" % lp_max)
+    print("  LP: 0.0=infinity  %.2f=closest (~9-10cm)" % lp_max)
     print("=" * 62)
     print("  Focus")
     print("    = / -         LP +0.1 / -0.1  (fine)")
@@ -378,6 +379,7 @@ def print_controls(lp_max):
     print("    m             toggle save resolution (FULL 9248x6944 <-> HALF 4624x3472)")
     print()
     print("    f             print current state to terminal")
+    print("    h             print this help")
     print("    q             quit")
     print("=" * 62)
     print("  QTGL: LP/EV/zoom instant.  still: 0.25s debounce restart.")
@@ -478,24 +480,28 @@ def main():
                 if state.backend == "qtgl": qbe.apply_zoom(state)
                 else: sbe.mark_dirty()
 
-            # -- Pan
+            # -- Pan (step scales with zoom: ~10% of visible area per keypress)
             elif key == 'i':
-                state.zoom_cy = clamp(state.zoom_cy - 0.05, 0.05, 0.95)
+                _ps = 0.1 / max(state.zoom, 1)
+                state.zoom_cy = clamp(state.zoom_cy - _ps, 0.05, 0.95)
                 if state.backend == "qtgl": qbe.apply_zoom(state)
                 else: sbe.mark_dirty()
 
             elif key == 'k':
-                state.zoom_cy = clamp(state.zoom_cy + 0.05, 0.05, 0.95)
+                _ps = 0.1 / max(state.zoom, 1)
+                state.zoom_cy = clamp(state.zoom_cy + _ps, 0.05, 0.95)
                 if state.backend == "qtgl": qbe.apply_zoom(state)
                 else: sbe.mark_dirty()
 
             elif key == 'j':
-                state.zoom_cx = clamp(state.zoom_cx - 0.05, 0.05, 0.95)
+                _ps = 0.1 / max(state.zoom, 1)
+                state.zoom_cx = clamp(state.zoom_cx - _ps, 0.05, 0.95)
                 if state.backend == "qtgl": qbe.apply_zoom(state)
                 else: sbe.mark_dirty()
 
             elif key == 'l':
-                state.zoom_cx = clamp(state.zoom_cx + 0.05, 0.05, 0.95)
+                _ps = 0.1 / max(state.zoom, 1)
+                state.zoom_cx = clamp(state.zoom_cx + _ps, 0.05, 0.95)
                 if state.backend == "qtgl": qbe.apply_zoom(state)
                 else: sbe.mark_dirty()
 
@@ -555,6 +561,10 @@ def main():
                 termios.tcsetattr(fd, termios.TCSADRAIN, old)
                 ev_bracket(state, qbe, sbe)
                 tty.setcbreak(fd)
+
+            # -- Help
+            elif key in ('h', 'H'):
+                print_controls(LP_MAX)
 
             # -- Info
             elif key in ('f', 'F'):

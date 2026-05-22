@@ -28,7 +28,7 @@ WIN         = "Arducam 64MP Preview"
 LP_MIN      = 0.0
 LP_MAX      = 10.0   # updated at startup from camera_controls (may be higher)
 ZOOM_MIN    = 1
-ZOOM_MAX    = 8
+ZOOM_MAX    = 20
 HISTORY_MAX = 80
 FONT        = cv2.FONT_HERSHEY_SIMPLEX
 

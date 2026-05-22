@@ -5,7 +5,7 @@
 # Zoom uses --roi (true sensor crop, not software zoom).
 # LP and focus metric shown in preview window title bar via --info-text.
 #
-# LensPosition: 0.0 = infinity, higher = closer (~12cm at max)
+# LensPosition: 0.0 = infinity, higher = closer (~9-10cm at max)
 #
 # Usage: python3 preview_focus_rpicamstill.py
 
@@ -30,11 +30,12 @@ SCAN_STEP  = 0.5          # LP step for auto-scan
 OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "captures")
 
 LP_MIN   = 0.0
-LP_MAX   = 10.0           # updated at startup by reading camera controls
+LP_USER_MAX = 16.0        # hard cap regardless of what camera reports
+LP_MAX   = LP_USER_MAX    # updated at startup by reading camera controls
 EV_MIN   = -4.0
 EV_MAX   =  4.0
 ZOOM_MIN = 1
-ZOOM_MAX = 8
+ZOOM_MAX = 20
 
 DEBOUNCE_S    = 0.25      # restart preview this many seconds after last key
 RESTART_DELAY = 0.15      # wait between terminate and start
@@ -80,10 +81,10 @@ def get_lp_max():
         ctrl = p.camera_controls.get("LensPosition")
         p.close()
         if ctrl and len(ctrl) >= 2 and ctrl[1] > 0:
-            return float(ctrl[1])
+            return min(float(ctrl[1]), LP_USER_MAX)
     except Exception:
         pass
-    return 10.0
+    return LP_USER_MAX
 
 
 def read_key():
@@ -273,7 +274,7 @@ def print_controls(lp_max):
     print()
     print("=" * 60)
     print("  PREVIEW FOCUS CONTROL  (rpicam-still native window)")
-    print("  LP: 0.0=infinity  %.2f=closest (~12cm)" % lp_max)
+    print("  LP: 0.0=infinity  %.2f=closest (~9-10cm)" % lp_max)
     print("=" * 60)
     print("  Focus")
     print("    = / -         LP +0.1 / -0.1    (fine)")
