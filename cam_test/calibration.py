@@ -1,113 +1,185 @@
 #!/usr/bin/env python3
-"""Focus calibration tool for Arducam 64MP.
-
-Scans LensPosition from SCAN_START to SCAN_END in steps of SCAN_STEP.
-Measures Laplacian sharpness at each position, saves images,
-plots the sharpness curve, and reports the best focus position.
-
-Output folder: ~/Desktop/calibration_YYYYMMDD_HHMMSS/
-  - lp{X.X}_sharpness{N}.jpg   (one image per position)
-  - sharpness_curve.png
-  - report.txt
-
-Usage:
-  python3 calibration.py
-"""
+# Focus calibration tool for Arducam 64MP (OV64A40).
+#
+# Two-phase scan:
+#   Phase 1 (coarse): scans SCAN_START to SCAN_END with --step (default 0.5)
+#   Phase 2 (fine):   scans +-FINE_RANGE around best position with step 0.1
+#
+# Measures Laplacian sharpness at each position, saves images,
+# plots the sharpness curve, and reports the best LensPosition.
+#
+# LensPosition: 0.0 = infinity, 10.0 = ~12cm closest
+# Scan modes (resolution used during scan):
+#   quick  2312x1736 ~26.7fps  fast, less detail
+#   normal 4624x3472 ~7.6fps   recommended
+#   full   9248x6944 ~2fps     slowest, maximum accuracy
+#
+# Output: ~/Desktop/calibration_YYYYMMDD_HHMMSS/
+#   coarse/  fine/  sharpness_curve.png  report.txt
+#
+# Usage:
+#   python3 calibration.py
+#   python3 calibration.py --step 1.0 --mode quick
+#   python3 calibration.py --step 0.5 --mode normal --no-fine
 
 import os
 import time
+import argparse
 import cv2
 import numpy as np
 import matplotlib.pyplot as plt
 from datetime import datetime
 from picamera2 import Picamera2
 
-# ========== Configuration ==========
-SCAN_START = 0.0
-SCAN_END = 10.0
-SCAN_STEP = 0.5
-CAPTURE_SIZE = (1920, 1440)   # lower res for fast scan; increase for accuracy
-SETTLE_TIME = 1.5              # seconds to wait after setting LensPosition
+SCAN_MODES = {
+    "quick":  (2312, 1736),
+    "normal": (4624, 3472),
+    "full":   (9248, 6944),
+}
 
-OUTPUT_DIR = os.path.expanduser(
-    f"~/Desktop/calibration_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-)
-os.makedirs(OUTPUT_DIR, exist_ok=True)
+SETTLE_TIMES = {
+    "quick":  1.0,
+    "normal": 2.0,
+    "full":   5.0,
+}
+
+SCAN_START  = 0.0
+SCAN_END    = 10.0
+FINE_RANGE  = 1.0   # scan best_lp +/- FINE_RANGE in phase 2
+FINE_STEP   = 0.1
 
 
-# ========== Sharpness Metric ==========
+def parse_args():
+    parser = argparse.ArgumentParser(description="Focus calibration - Arducam 64MP")
+    parser.add_argument("--step", type=float, default=0.5,
+                        help="Coarse scan step (default: 0.5)")
+    parser.add_argument("--mode", choices=list(SCAN_MODES.keys()), default="normal",
+                        help="Scan resolution: quick/normal/full (default: normal)")
+    parser.add_argument("--no-fine", action="store_true",
+                        help="Skip phase-2 fine scan around best position")
+    return parser.parse_args()
+
+
 def laplacian_sharpness(image_bgr):
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     return cv2.Laplacian(gray, cv2.CV_64F).var()
 
 
-# ========== Main Calibration ==========
-def run_calibration():
-    n_steps = round((SCAN_END - SCAN_START) / SCAN_STEP)
-    positions = [round(SCAN_START + i * SCAN_STEP, 1) for i in range(n_steps + 1)]
+def scan_range(picam2, positions, settle, out_dir, label):
+    os.makedirs(out_dir, exist_ok=True)
+    scores = []
+    print("[%s] %d positions: %.2f -> %.2f" % (label, len(positions), positions[0], positions[-1]))
 
+    for lp in positions:
+        picam2.set_controls({"LensPosition": lp})
+        time.sleep(settle)
+        frame = picam2.capture_array()
+        score = laplacian_sharpness(frame)
+        scores.append(score)
+        fname = "lp%.2f_s%.0f.jpg" % (lp, score)
+        cv2.imwrite(os.path.join(out_dir, fname), frame)
+        print("  LP=%.2f  sharpness=%.1f" % (lp, score))
+
+    return scores
+
+
+def plot_curve(positions, scores, best_lp, best_score, path, title):
+    plt.figure(figsize=(10, 5))
+    plt.plot(positions, scores, "b-o", markersize=4, linewidth=1.5)
+    plt.axvline(best_lp, color="r", linestyle="--",
+                label="Best LP=%.2f  score=%.0f" % (best_lp, best_score))
+    plt.xlabel("LensPosition  (0.0=infinity, 10.0=~12cm)")
+    plt.ylabel("Sharpness (Laplacian variance)")
+    plt.title(title)
+    plt.legend()
+    plt.grid(True, alpha=0.4)
+    plt.tight_layout()
+    plt.savefig(path, dpi=150)
+    plt.close()
+
+
+def run_calibration():
+    args = parse_args()
+    width, height = SCAN_MODES[args.mode]
+    settle = SETTLE_TIMES[args.mode]
+
+    out_root = os.path.expanduser(
+        "~/Desktop/calibration_%s" % datetime.now().strftime("%Y%m%d_%H%M%S")
+    )
+    os.makedirs(out_root, exist_ok=True)
+    print("Output: %s" % out_root)
+    print("Mode=%s (%dx%d)  step=%.2f  settle=%.1fs" % (args.mode, width, height, args.step, settle))
+
+    # Setup camera
     picam2 = Picamera2()
     config = picam2.create_preview_configuration(
-        main={"size": CAPTURE_SIZE, "format": "BGR888"}
+        main={"size": (width, height), "format": "BGR888"}
     )
     picam2.configure(config)
     picam2.start()
     time.sleep(2)
+    picam2.set_controls({"AfMode": 0, "LensPosition": SCAN_START})
+    time.sleep(settle)
 
-    picam2.set_controls({"AfMode": 0, "LensPosition": positions[0]})
-    time.sleep(SETTLE_TIME)
+    # Phase 1: coarse scan
+    n = round((SCAN_END - SCAN_START) / args.step)
+    coarse_pos = [round(SCAN_START + i * args.step, 2) for i in range(n + 1)]
+    coarse_scores = scan_range(picam2, coarse_pos, settle,
+                               os.path.join(out_root, "coarse"), "Phase1-Coarse")
 
-    sharpness_scores = []
-    print(f"Scanning {len(positions)} positions: {positions[0]:.1f} → {positions[-1]:.1f}")
-    print(f"Output: {OUTPUT_DIR}\n")
+    best_idx = int(np.argmax(coarse_scores))
+    best_lp_coarse = coarse_pos[best_idx]
+    print("\nCoarse best: LP=%.2f  sharpness=%.1f" % (best_lp_coarse, coarse_scores[best_idx]))
 
-    for lp in positions:
-        picam2.set_controls({"LensPosition": lp})
-        time.sleep(SETTLE_TIME)
+    plot_curve(coarse_pos, coarse_scores, best_lp_coarse, coarse_scores[best_idx],
+               os.path.join(out_root, "coarse_curve.png"), "Coarse Scan")
 
-        frame = picam2.capture_array()
-        score = laplacian_sharpness(frame)
-        sharpness_scores.append(score)
+    # Phase 2: fine scan around best position
+    fine_pos = []
+    fine_scores = []
+    best_lp_final = best_lp_coarse
+    best_score_final = coarse_scores[best_idx]
 
-        img_name = f"lp{lp:.1f}_sharpness{score:.0f}.jpg"
-        cv2.imwrite(os.path.join(OUTPUT_DIR, img_name), frame)
-        print(f"  LP={lp:.1f}  sharpness={score:.1f}")
+    if not args.no_fine:
+        fine_start = max(SCAN_START, round(best_lp_coarse - FINE_RANGE, 2))
+        fine_end   = min(SCAN_END,   round(best_lp_coarse + FINE_RANGE, 2))
+        n_fine     = round((fine_end - fine_start) / FINE_STEP)
+        fine_pos   = [round(fine_start + i * FINE_STEP, 2) for i in range(n_fine + 1)]
+        fine_scores = scan_range(picam2, fine_pos, settle,
+                                 os.path.join(out_root, "fine"), "Phase2-Fine")
+
+        fine_best_idx  = int(np.argmax(fine_scores))
+        best_lp_final  = fine_pos[fine_best_idx]
+        best_score_final = fine_scores[fine_best_idx]
+        print("\nFine best: LP=%.2f  sharpness=%.1f" % (best_lp_final, best_score_final))
+
+        plot_curve(fine_pos, fine_scores, best_lp_final, best_score_final,
+                   os.path.join(out_root, "fine_curve.png"), "Fine Scan")
 
     picam2.stop()
     picam2.close()
 
-    # Best position
-    best_idx = int(np.argmax(sharpness_scores))
-    best_lp = positions[best_idx]
-    best_score = sharpness_scores[best_idx]
-
     # Text report
-    report_path = os.path.join(OUTPUT_DIR, "report.txt")
+    report_path = os.path.join(out_root, "report.txt")
     with open(report_path, "w") as f:
-        f.write(f"Best LensPosition: {best_lp:.1f}  (sharpness={best_score:.1f})\n\n")
-        for lp, score in zip(positions, sharpness_scores):
-            marker = " <-- best" if lp == best_lp else ""
-            f.write(f"  LP={lp:.1f}  sharpness={score:.1f}{marker}\n")
+        f.write("=== Arducam 64MP Focus Calibration Report ===\n")
+        f.write("Mode: %s (%dx%d)  step=%.2f\n\n" % (args.mode, width, height, args.step))
+        f.write("BEST LensPosition: %.2f  (sharpness=%.1f)\n" % (best_lp_final, best_score_final))
+        f.write("  -> Use this value in capture_one.py --lens-position %.2f\n\n" % best_lp_final)
+        f.write("--- Coarse scan ---\n")
+        for lp, sc in zip(coarse_pos, coarse_scores):
+            tag = " <-- coarse best" if lp == best_lp_coarse else ""
+            f.write("  LP=%.2f  sharpness=%.1f%s\n" % (lp, sc, tag))
+        if fine_pos:
+            f.write("\n--- Fine scan (LP %.2f to %.2f, step %.2f) ---\n" % (
+                fine_pos[0], fine_pos[-1], FINE_STEP))
+            for lp, sc in zip(fine_pos, fine_scores):
+                tag = " <-- BEST" if lp == best_lp_final else ""
+                f.write("  LP=%.2f  sharpness=%.1f%s\n" % (lp, sc, tag))
 
-    # Sharpness curve plot
-    plt.figure(figsize=(10, 5))
-    plt.plot(positions, sharpness_scores, "b-o", markersize=5, linewidth=1.5)
-    plt.axvline(best_lp, color="r", linestyle="--", label=f"Best LP={best_lp:.1f}  score={best_score:.0f}")
-    plt.xlabel("LensPosition")
-    plt.ylabel("Sharpness (Laplacian variance)")
-    plt.title("64MP Focus Calibration — Sharpness Curve")
-    plt.legend()
-    plt.grid(True, alpha=0.4)
-    plt.tight_layout()
-    curve_path = os.path.join(OUTPUT_DIR, "sharpness_curve.png")
-    plt.savefig(curve_path, dpi=150)
-    plt.close()
-
-    print(f"\n[Result] Best LensPosition: {best_lp:.1f}  (sharpness={best_score:.1f})")
-    print(f"[Output] {OUTPUT_DIR}")
-    print(f"  {len(positions)} images saved")
-    print(f"  sharpness_curve.png")
-    print(f"  report.txt")
+    print("\n[Result] Best LensPosition = %.2f  (sharpness=%.1f)" % (best_lp_final, best_score_final))
+    print("[Tip]    Use: python3 capture_one.py --lens-position %.2f" % best_lp_final)
+    print("[Output] %s" % out_root)
 
 
 if __name__ == "__main__":

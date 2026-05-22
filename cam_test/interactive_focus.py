@@ -46,7 +46,7 @@ def get_key():
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
-print("Manual Focus Control — 64MP Camera")
+print("Manual Focus Control - 64MP Camera")
 print("w: +step | s: -step | t: set step | c: read metadata | p: save photo | q: quit")
 
 while True:
