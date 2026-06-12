@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-# Timed batch capture with manual focus sweep for Arducam 64MP (OV64A40).
+# Timed batch capture for Arducam 64MP (OV64A40).
 #
-# Every INTERVAL_SECONDS: captures one image at each LensPosition in LENS_POSITIONS.
-# Uses rpicam-still for maximum quality.
+# Every INTERVAL_SECONDS, captures two groups of 5 photos each:
+#   - auto group:  one-shot autofocus (Picamera2) finds best LensPosition,
+#                  then captures best_lp + [-2,-1,0,1,2]*STEP
+#   - fixed group: FIXED_LP + [-2,-1,0,1,2]*STEP
+#
+# All captures use rpicam-still subprocess (avoids OOM on full 64MP).
 #
 # LensPosition: 0.0 = infinity, 16.0 = ~9-10cm closest
 #
-# Output: ~/Desktop/images/manual_focus/
+# Output: ~/Desktop/images/auto_focus/, ~/Desktop/images/fixed_focus/
 # Log:    ~/Desktop/images/batch_log.txt
 
 import os
@@ -15,38 +19,29 @@ import logging
 import subprocess
 import shutil
 from datetime import datetime
+from picamera2 import Picamera2
 
 # ========== Configuration ==========
 
-# Sensor modes -> rpicam-still --mode string
-# Spec: full(64MP ~2fps) half(16MP ~7.6fps) 4k(~14.8fps) mid(4MP ~26.7fps) 1080p(~45fps)
-CAPTURE_MODES = {
-    "full":  "9248:6944:12:P",
-    "half":  "4624:3472:12:P",
-    "4k":    "3840:2160:12:P",
-    "mid":   "2312:1736:12:P",
-    "1080p": "1920:1080:12:P",
-}
+INTERVAL_SECONDS = 1800   # 30 minutes between cycles
+FIXED_LP         = 5.0    # fixed-focus target LensPosition (edit as needed)
+STEP             = 0.2    # LensPosition spacing between neighboring shots
+OFFSETS          = [-2, -1, 0, 1, 2]  # 5 shots per group: center +/- 2*STEP
 
-CAPTURE_MODE  = "full"         # change to "half" for faster captures
-INTERVAL_SECONDS = 1800        # 30 minutes between cycles
+LP_MIN, LP_MAX = 0.0, 16.0
 
-# LensPosition sweep: 0.0=infinity, 16.0=~9-10cm
-# Finer step = more positions per cycle, longer each cycle
-LENS_START    = 1.0
-LENS_END      = 16.0
-LENS_STEP     = 0.5            # 0.5 gives 19 positions; use 1.0 for 10 positions
+CAPTURE_MODE = "9248:6944:12:P"  # full 64MP
 
-# Exposure compensation applied to every capture
-EV_LIST = [0]                  # add e.g. [-1, 0, 1] to bracket exposures
+AF_POLL_INTERVAL = 0.1
+AF_MAX_POLLS     = 80   # ~8s max wait for autofocus to settle
 
-SETTLE_TIME   = 3              # seconds to wait after rpicam-still call before next shot
+BASE_DIR  = os.path.expanduser("~/Desktop/images")
+AUTO_DIR  = os.path.join(BASE_DIR, "auto_focus")
+FIXED_DIR = os.path.join(BASE_DIR, "fixed_focus")
+LOG_FILE  = os.path.join(BASE_DIR, "batch_log.txt")
 
-BASE_DIR   = os.path.expanduser("~/Desktop/images")
-MANUAL_DIR = os.path.join(BASE_DIR, "manual_focus")
-LOG_FILE   = os.path.join(BASE_DIR, "batch_log.txt")
-
-os.makedirs(MANUAL_DIR, exist_ok=True)
+os.makedirs(AUTO_DIR, exist_ok=True)
+os.makedirs(FIXED_DIR, exist_ok=True)
 
 # ========== Logging ==========
 logging.basicConfig(
@@ -90,52 +85,79 @@ def log_system_status():
     log("[Sys] Disk=%s  Temp=%s  Mem=%s" % (get_disk_usage(), get_cpu_temp(), get_memory_usage()))
 
 
+# ========== Autofocus (Picamera2, one-shot) ==========
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def autofocus_once():
+    """Run one-shot autofocus via Picamera2 and return the resulting LensPosition (or None)."""
+    picam2 = Picamera2()
+    try:
+        picam2.configure(picam2.create_preview_configuration())
+        picam2.start()
+        time.sleep(1)
+
+        picam2.set_controls({"AfMode": 1, "AfRange": 2, "AfTrigger": 0})
+        af_state = 0
+        for _ in range(AF_MAX_POLLS):
+            time.sleep(AF_POLL_INTERVAL)
+            md = picam2.capture_metadata()
+            af_state = md.get("AfState", 0)
+            if af_state in (2, 3):
+                break
+
+        md = picam2.capture_metadata()
+        lp = md.get("LensPosition")
+        if lp is None:
+            log("[AF] Failed: no LensPosition in metadata")
+            return None
+        log("[AF] %s  LP=%.2f" % ("OK" if af_state == 2 else "Timeout", lp))
+        return round(clamp(float(lp), LP_MIN, LP_MAX), 2)
+    finally:
+        picam2.stop()
+        picam2.close()
+
+
 # ========== Capture ==========
-def build_lens_positions():
-    n = round((LENS_END - LENS_START) / LENS_STEP)
-    return [round(LENS_START + i * LENS_STEP, 2) for i in range(n + 1)]
+def capture_group(center_lp, label, out_dir):
+    if center_lp is None:
+        log("[%s] Skipped (no center LensPosition)" % label)
+        return
 
+    for off in OFFSETS:
+        lp = round(clamp(center_lp + off * STEP, LP_MIN, LP_MAX), 2)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        fname = "%s_%s_lp%.2f.jpg" % (timestamp, label, lp)
+        output_file = os.path.join(out_dir, fname)
 
-def capture_focus_sweep():
-    mode_str  = CAPTURE_MODES[CAPTURE_MODE]
-    positions = build_lens_positions()
-    log("[Sweep] Mode=%s  Positions=%d (%.1f to %.1f, step %.1f)" % (
-        CAPTURE_MODE, len(positions), positions[0], positions[-1], LENS_STEP))
-
-    for lp in positions:
-        for ev in EV_LIST:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            ev_tag = ("_ev%+.0f" % ev) if ev != 0 else ""
-            fname = "%s_%s_lp%.2f%s.jpg" % (timestamp, CAPTURE_MODE, lp, ev_tag)
-            output_file = os.path.join(MANUAL_DIR, fname)
-
-            cmd = (
-                "rpicam-still -n --immediate --mode %s "
-                "--lens-position %.2f --ev %d -o %s"
-                % (mode_str, lp, ev, output_file)
-            )
-            log("[Capture] LP=%.2f EV=%+d -> %s" % (lp, ev, fname))
-            ret = os.system(cmd)
-            if ret != 0:
-                log("[Error] rpicam-still failed (exit %d)" % ret)
-            time.sleep(SETTLE_TIME)
-
-    log("[Sweep] Done. Captured %d images." % (len(positions) * len(EV_LIST)))
+        cmd = (
+            "rpicam-still -n --immediate --mode %s "
+            "--autofocus-mode manual --lens-position %.2f -o %s"
+            % (CAPTURE_MODE, lp, output_file)
+        )
+        log("[%s] LP=%.2f -> %s" % (label, lp, fname))
+        ret = os.system(cmd)
+        if ret != 0:
+            log("[Error] rpicam-still failed (exit %d)" % ret)
+        time.sleep(1)
 
 
 # ========== Main Loop ==========
 def main_loop():
-    positions = build_lens_positions()
     log("[Start] Batch focus capture")
-    log("[Config] Mode=%s  LP=%.1f-%.1f step=%.2f  EV=%s  Interval=%ds" % (
-        CAPTURE_MODE, LENS_START, LENS_END, LENS_STEP, EV_LIST, INTERVAL_SECONDS))
-    log("[Config] Output: %s" % MANUAL_DIR)
+    log("[Config] FIXED_LP=%.2f  STEP=%.2f  Interval=%ds" % (FIXED_LP, STEP, INTERVAL_SECONDS))
+    log("[Config] Output: %s, %s" % (AUTO_DIR, FIXED_DIR))
 
     while True:
         try:
             log("=== New capture cycle ===")
             log_system_status()
-            capture_focus_sweep()
+
+            best_lp = autofocus_once()
+            capture_group(best_lp, "auto", AUTO_DIR)
+            capture_group(FIXED_LP, "fixed", FIXED_DIR)
+
             log("[Done] Sleeping %ds...\n" % INTERVAL_SECONDS)
             time.sleep(INTERVAL_SECONDS)
         except Exception as e:

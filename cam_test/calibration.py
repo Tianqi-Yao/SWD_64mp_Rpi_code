@@ -166,7 +166,7 @@ def run_calibration():
         f.write("=== Arducam 64MP Focus Calibration Report ===\n")
         f.write("Mode: %s (%dx%d)  step=%.2f\n\n" % (args.mode, width, height, args.step))
         f.write("BEST LensPosition: %.2f  (sharpness=%.1f)\n" % (best_lp_final, best_score_final))
-        f.write("  -> Use this value in capture_one.py --lens-position %.2f\n\n" % best_lp_final)
+        f.write("  -> Use this value as FIXED_LP in batch_focus_capture.py (currently %.2f)\n\n" % best_lp_final)
         f.write("--- Coarse scan ---\n")
         for lp, sc in zip(coarse_pos, coarse_scores):
             tag = " <-- coarse best" if lp == best_lp_coarse else ""
@@ -179,7 +179,7 @@ def run_calibration():
                 f.write("  LP=%.2f  sharpness=%.1f%s\n" % (lp, sc, tag))
 
     print("\n[Result] Best LensPosition = %.2f  (sharpness=%.1f)" % (best_lp_final, best_score_final))
-    print("[Tip]    Use: python3 capture_one.py --lens-position %.2f" % best_lp_final)
+    print("[Tip]    Set FIXED_LP = %.2f in batch_focus_capture.py" % best_lp_final)
     print("[Output] %s" % out_root)
 
 
