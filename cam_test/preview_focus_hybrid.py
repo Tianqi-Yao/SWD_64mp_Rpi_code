@@ -342,6 +342,64 @@ def ev_bracket(state, qbe, sbe):
     print("[EV-BRACKET] Done. Output: %s" % OUTPUT_DIR)
 
 
+# -- Autofocus --
+
+def autofocus_once(state, qbe, sbe):
+    """One-shot AF: trigger, wait for result, lock LP, return to manual."""
+    print("\n[AF] One-shot autofocus (up to 8s)...")
+
+    def _do_af(cam):
+        cam.set_controls({"AfMode": 1, "AfRange": 2, "AfTrigger": 0})
+        af_state = 0
+        for i in range(80):
+            time.sleep(0.1)
+            md = cam.capture_metadata()
+            af_state = md.get("AfState", 0)
+            if i % 10 == 0:
+                print("[AF] Scanning... %.1fs" % (i * 0.1), flush=True)
+            if af_state in (2, 3):
+                break
+        md = cam.capture_metadata()
+        lp = md.get("LensPosition")
+        af_state = md.get("AfState", af_state)
+        return lp, af_state
+
+    if state.backend == "qtgl":
+        if not qbe.alive():
+            print("[AF] Camera not running.")
+            return
+        lp, af_state = _do_af(qbe.cam)
+        if lp is not None:
+            state.lp = round(clamp(float(lp), LP_MIN, LP_MAX), 2)
+        qbe.cam.set_controls({"AfMode": 0, "LensPosition": state.lp})
+        print("[AF] %s  LP=%.2f" % ("OK" if af_state == 2 else "Failed", state.lp))
+
+    else:
+        sbe.stop()
+        time.sleep(0.3)
+        p = None
+        try:
+            p = Picamera2()
+            cfg = p.create_preview_configuration(main={"size": (1280, 720)})
+            p.configure(cfg)
+            p.start()
+            time.sleep(1.0)
+            lp, af_state = _do_af(p)
+            if lp is not None:
+                state.lp = round(clamp(float(lp), LP_MIN, LP_MAX), 2)
+            print("[AF] %s  LP=%.2f" % ("OK" if af_state == 2 else "Failed", state.lp))
+        except Exception as e:
+            print("[AF] Error: %s" % e)
+        finally:
+            if p is not None:
+                try: p.stop()
+                except Exception: pass
+                try: p.close()
+                except Exception: pass
+        time.sleep(0.3)
+        sbe.start(state)
+
+
 # -- Print controls --
 
 def print_controls(lp_max):
@@ -354,6 +412,7 @@ def print_controls(lp_max):
     print("    = / -         LP +0.1 / -0.1  (fine)")
     print("    ] / [         LP +0.5 / -0.5  (medium)")
     print("    . / ,         LP +1.0 / -1.0  (coarse)")
+    print("    t             one-shot autofocus (lock LP when done)")
     print()
     print("  Exposure")
     print("    e / w         EV +0.5 / -0.5")
@@ -545,6 +604,12 @@ def main():
                 state.save_full = not state.save_full
                 print("\n[RES] Save: %s" % (
                     "9248x6944 FULL" if state.save_full else "4624x3472 HALF"))
+
+            # -- Autofocus
+            elif key in ('t', 'T'):
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+                autofocus_once(state, qbe, sbe)
+                tty.setcbreak(fd)
 
             # -- Capture
             elif key in ('s', 'S'):
